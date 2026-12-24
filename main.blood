@@ -1,7 +1,25 @@
 namespace feather
 
 priv extern service Dom {
-    fn extract(data: [u8], url: std.ffi.CStr, query: std.ffi.CStr, links: i32) -> i32 = "extract_dom"
+    fn extract(data: [u8], url: std.ffi.CStr, query: std.ffi.CStr, links: i32, encoding: std.ffi.CStr) -> i32 = "extract_dom"
+}
+
+priv fn charset_of(ctype: str) -> str {
+    let at = std.text.find_fold_from(ctype, "charset=", 0) ?? ctype.len
+    if at >= ctype.len { return "" }
+    let rest = ctype[at + 8..ctype.len].trim()
+    let cut = std.text.find(rest, ";") ?? rest.len
+    let value = rest[0..cut].trim()
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        return value[1..value.len - 1].clone()
+    }
+    value.clone()
+}
+
+test "charset from content-type" {
+    assert charset_of("text/html; charset=utf-8") == "utf-8"
+    assert charset_of("Text/HTML; CHARSET=\"Shift_JIS\"; q=1") == "Shift_JIS"
+    assert charset_of("text/html") == ""
 }
 
 priv fn web(url: str) -> bool {
@@ -54,19 +72,25 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             _ => { return error(usage) },
         }
         let cmd = std.sys.command("curl")
-        cmd.args = ["-q", "-gfsSL", "--proto", "=http,https", "--max-time", "20", "--max-filesize", "8388608", "--write-out", "\n%{url_effective}", "--", a[0].clone()]
+        cmd.args = ["-q", "-gfsSL", "--proto", "=http,https", "--max-time", "20", "--max-filesize", "8388608", "--write-out", "\n%{url_effective}\n%{content_type}", "--", a[0].clone()]
         cmd.stderr = .Inherit
-        let result = std.sys.Process.run(cmd) catch { std.sys.Nonzero { .. } => { return error("fetch failed") }, _ => ? }
-        let split = std.text.rfind(result.stdout, "\n") ?? 0
-        if split == 0 || split > 8388608 { return error("empty or oversized page") }
-        let body = result.stdout[0..split]
+        let result = std.sys.run_bytes(cmd, 0)?
+        if result.status is .Code { code: 0 } {} else { return error("fetch failed") }
+        let out: [u8] = result.stdout
+        let last = std.bytes.rfind_byte(out, 10u8) ?? out.len
+        if last >= out.len { return error("empty or oversized page") }
+        let head = out[0..last]
+        let sep = std.bytes.rfind_byte(head, 10u8) ?? head.len
+        if sep == 0 || sep >= head.len || sep > 8388608 { return error("empty or oversized page") }
+        let body = head[0..sep]
         if mode == "html" {
             std.sys.Stdio.write_out(body)?
             return 0
         }
-        let base = std.ffi.CStr.from_str(result.stdout[split + 1..result.stdout.len()])?
+        let base = std.ffi.CStr.from_str(std.text.from_utf8_slice(head[sep + 1..head.len])?)?
+        let charset = std.ffi.CStr.from_str(charset_of(std.text.from_utf8_slice(out[last + 1..out.len])?))?
         let expr = std.ffi.CStr.from_str(query)?
-        if Dom.extract(body, base, expr, if mode == "links" { 1 } else { 0 }) != 0 { return error("invalid HTML or XPath node query") }
+        if Dom.extract(body, base, expr, if mode == "links" { 1 } else { 0 }, charset) != 0 { return error("invalid HTML or XPath node query") }
         0
     }
 }

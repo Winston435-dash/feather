@@ -11,14 +11,17 @@ def render(page, url, args):
     response = page.goto(url, timeout=25000)
     if response and not response.ok:
         raise ValueError(f'HTTP {response.status}')
+    def loc(selector):
+        return page.locator(selector).first
+
     actions = iter(args or ['text'])
     for op in actions:
         match op:
-            case 'click': page.locator(next(actions)).click()
-            case 'wait': page.locator(next(actions)).wait_for()
-            case 'fill': page.locator(next(actions)).fill(next(actions))
+            case 'click': loc(next(actions)).click()
+            case 'wait': loc(next(actions)).wait_for()
+            case 'fill': loc(next(actions)).fill(next(actions))
             case 'press': page.keyboard.press(next(actions))
-            case 'read': print(page.locator(next(actions)).inner_text())
+            case 'read': print(loc(next(actions)).inner_text())
             case 'text': print(page.locator('body').inner_text())
             case 'title': print(page.title())
             case 'html': print(page.content())
