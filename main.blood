@@ -1,0 +1,72 @@
+namespace feather
+
+priv extern service Dom {
+    fn extract(data: [u8], url: std.ffi.CStr, query: std.ffi.CStr, links: i32) -> i32 = "extract_dom"
+}
+
+priv fn web(url: str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://")) && !url.contains("\n")
+}
+
+test "only web navigation" {
+    assert web("https://example.org")
+    assert !web("file:///etc/hosts")
+    assert !web("--config")
+}
+
+priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, std.mem.Arena, Dom } {
+        let a = std.os.args()
+        let usage = "feather URL [text|html|title|links|xpath QUERY] or feather URL --js [actions...]\nDevbox actions: text, html, title, links, click CSS, fill CSS VALUE, press KEY, wait CSS, read CSS, eval JS, screenshot NEW.png\n"
+        if a.is_empty() || a[0] == "--help" {
+            std.sys.Stdio.write_out(usage)?
+            return 0
+        }
+        if a[0] == "--version" {
+            std.sys.Stdio.write_out("feather 0.1.0\n")?
+            return 0
+        }
+        if !web(a[0]) { return error("expected HTTP(S) URL") }
+        let mode = if a.len() > 1 { a[1].clone() } else { "text" }
+        if mode == "--js" {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if home.is_empty() { return error("HOME missing") }
+            let runner = std.sys.command("$home/venvs/camoufox/bin/python")
+            runner.args = ["-I", "$home/projects/feather/render.py", a[0].clone()]
+            for i in 2..a.len() { runner.args.push(a[i].clone()) }
+            runner.stdout = .Inherit
+            runner.stderr = .Inherit
+            std.sys.Process.run(runner) catch { std.sys.Nonzero { .. } => { return 1 }, _ => ? }
+            return 0
+        }
+        if a.len() > 2 && mode != "xpath" { return error(usage) }
+        let query = match mode {
+            "text" => "//body//text()[not(ancestor::script or ancestor::style or ancestor::template or ancestor::*[@hidden])]",
+            "links" => "//a/@href",
+            "title" => "//title",
+            "html" => "",
+            "xpath" if a.len() == 3 => a[2].clone(),
+            _ => { return error(usage) },
+        }
+        let cmd = std.sys.command("curl")
+        cmd.args = ["-q", "-gfsSL", "--proto", "=http,https", "--max-time", "20", "--max-filesize", "8388608", "--write-out", "\n%{url_effective}", "--", a[0].clone()]
+        cmd.stderr = .Inherit
+        let result = std.sys.Process.run(cmd) catch { std.sys.Nonzero { .. } => { return error("fetch failed") }, _ => ? }
+        let split = std.text.rfind(result.stdout, "\n") ?? 0
+        if split == 0 || split > 8388608 { return error("empty or oversized page") }
+        let body = result.stdout[0..split]
+        if mode == "html" {
+            std.sys.Stdio.write_out(body)?
+            return 0
+        }
+        let base = std.ffi.CStr.from_str(result.stdout[split + 1..result.stdout.len()])?
+        let expr = std.ffi.CStr.from_str(query)?
+        if Dom.extract(body, base, expr, if mode == "links" { 1 } else { 0 }) != 0 { return error("invalid HTML or XPath node query") }
+        0
+    }
+}
